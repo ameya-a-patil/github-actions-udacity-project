@@ -1,0 +1,207 @@
+name: Test, Build and Deploy Knowledge Base
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - ".gitignore"
+      - "README.md"
+      - "CONTRIBUTING.md"
+      - "LICENSE"
+
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Force an emergency deployment"
+        required: true
+        type: boolean
+        default: true
+
+# Allow only one run of this workflow at a time.
+# When a newer run starts, any older queued or running workflow is canceled.
+concurrency:
+  group: pages-deployment
+  cancel-in-progress: true
+
+# Deny permissions by default. Each job receives only what it needs.
+permissions: {}
+
+# Performance target: the complete workflow should normally finish within 180 seconds.
+env:
+  NODE_VERSION: "20"
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run all linters
+        run: npm run lint
+
+      - name: Validate URL checker timeout variable
+        env:
+          URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
+        shell: bash
+        run: |
+          if [[ -z "$URL_CHECKER_TIMEOUT" ]]; then
+            echo "::error::Repository variable URL_CHECKER_TIMEOUT is not configured."
+            exit 1
+          fi
+
+          if [[ ! "$URL_CHECKER_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::URL_CHECKER_TIMEOUT must be a positive number of seconds."
+            exit 1
+          fi
+
+      - name: Run all JavaScript scripts
+        env:
+          URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
+        shell: bash
+        run: |
+          mapfile -d '' scripts < <(
+            find script -type f -name '*.js' -print0 | sort -z
+          )
+
+          if (( ${#scripts[@]} == 0 )); then
+            echo "::error::No JavaScript files were found under script/."
+            exit 1
+          fi
+
+          for script_file in "${scripts[@]}"; do
+            echo "Running ${script_file}"
+            node "$script_file"
+          done
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - test
+
+    permissions:
+      contents: read
+
+    outputs:
+      pages_url: ${{ steps.pages.outputs.base_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v4
+
+      - name: Build static pages
+        env:
+          PATH_PREFIX: /${{ github.event.repository.name }}/
+        run: npm run build
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - test
+      - build
+
+    # Pull requests are tested and built but never deployed.
+    # Manual deployment requires the force_deploy option.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.force_deploy)
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      issues: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: Create deployment status issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOYMENT_OUTCOME: ${{ steps.deployment.outcome }}
+          DEPLOYED_URL: ${{ steps.deployment.outputs.page_url }}
+          CONFIGURED_URL: ${{ needs.build.outputs.pages_url }}
+        shell: bash
+        run: |
+          gh auth status
+
+          deployment_date="$(date -u +'%Y-%m-%d')"
+
+          if [[ "$DEPLOYMENT_OUTCOME" == "success" ]]; then
+            deployment_status="succeeded"
+            knowledge_base_url="$DEPLOYED_URL"
+          else
+            deployment_status="failed"
+            knowledge_base_url="$CONFIGURED_URL"
+          fi
+
+          if [[ -z "$knowledge_base_url" ]]; then
+            knowledge_base_url="Unavailable because the deployment failed"
+          fi
+
+          gh issue create \
+            --title "${deployment_date} - Deployment: ${deployment_status}" \
+            --body "URL: ${knowledge_base_url}"
+
+      - name: Fail job when deployment failed
+        if: steps.deployment.outcome != 'success'
+        run: |
+          echo "::error::GitHub Pages deployment failed."
+          exit 1
