@@ -62,7 +62,7 @@ jobs:
         run: npm ci
 
       - name: Run all linters
-        run: npm run lint
+        run: npm run lint:all
 
       - name: Validate URL checker timeout variable
         env:
@@ -133,7 +133,7 @@ jobs:
       - name: Build static pages
         env:
           PATH_PREFIX: /${{ github.event.repository.name }}/
-        run: npm run build
+        run: npm run prod
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v4
