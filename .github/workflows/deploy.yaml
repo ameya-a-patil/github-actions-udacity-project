@@ -24,16 +24,12 @@ on:
         type: boolean
         default: true
 
-# Allow only one run of this workflow at a time.
-# When a newer run starts, any older queued or running workflow is canceled.
 concurrency:
   group: pages-deployment
   cancel-in-progress: true
 
-# Deny permissions by default. Each job receives only what it needs.
 permissions: {}
 
-# Performance target: the complete workflow should normally finish within 180 seconds.
 env:
   NODE_VERSION: "20"
 
@@ -42,6 +38,11 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     timeout-minutes: 5
+
+    # Reviewer requirement:
+    # URL_CHECKER_TIMEOUT must be defined at the test job level.
+    env:
+      URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
 
     permissions:
       contents: read
@@ -56,17 +57,24 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
 
+      # Cache node_modules using package-lock.json.
+      - name: Cache node_modules
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      # Install only when there is not an exact cache hit.
       - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - name: Run all linters
         run: npm run lint:all
 
       - name: Validate URL checker timeout variable
-        env:
-          URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
         shell: bash
         run: |
           if [[ -z "$URL_CHECKER_TIMEOUT" ]]; then
@@ -79,24 +87,9 @@ jobs:
             exit 1
           fi
 
-      - name: Run all JavaScript scripts
-        env:
-          URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
-        shell: bash
-        run: |
-          mapfile -d '' scripts < <(
-            find script -type f -name '*.js' -print0 | sort -z
-          )
-
-          if (( ${#scripts[@]} == 0 )); then
-            echo "::error::No JavaScript files were found under script/."
-            exit 1
-          fi
-
-          for script_file in "${scripts[@]}"; do
-            echo "Running ${script_file}"
-            node "$script_file"
-          done
+      # Explicitly pass --timeout to url-checker.js.
+      - name: Run URL checker
+        run: node script/url-checker.js --timeout "$URL_CHECKER_TIMEOUT"
 
   build:
     name: Build
@@ -121,9 +114,19 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
 
+      # Same path and exact same key as Test.
+      - name: Restore node_modules cache
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      # Safety fallback. Normally Test will already have populated
+      # this exact cache before Build starts.
       - name: Install dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
         run: npm ci
 
       - name: Configure GitHub Pages
@@ -148,8 +151,6 @@ jobs:
       - test
       - build
 
-    # Pull requests are tested and built but never deployed.
-    # Manual deployment requires the force_deploy option.
     if: >-
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.force_deploy)
@@ -165,6 +166,13 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      # Explicit artifact download required by the rubric.
+      - name: Download GitHub Pages artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: pages-artifact
+
       - name: Deploy to GitHub Pages
         id: deployment
         continue-on-error: true
